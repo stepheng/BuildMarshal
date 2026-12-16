@@ -1,5 +1,7 @@
 # BuildMarshal
 
+[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 When several coding agents or CI jobs start builds at once on the same machine, they compete for CPU and memory. Even if each project limits its own workers, the combined load can slow every build down.
 
 BuildMarshal limits how many build and test commands run at once across repositories. Prefix your usual command with `build-slot`, for example `build-slot npm test`. When all slots are busy, the next command waits for one to free up.
@@ -518,3 +520,7 @@ For live evaluation start fresh sessions in a disposable project for each
 client, send the sample prompts in the test and compare transcripts to the
 expected actions, including a single lease and observed counts. Offline
 checks cannot establish model compliance.
+
+## License
+
+BuildMarshal is available under the [MIT License](LICENSE).
