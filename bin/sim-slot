@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# Run a command on one of a few machine-wide test simulators, so parallel Claude Code and Codex sessions (in any project)
+# share a small pool instead of each creating, and leaking, simulators of their own.
+#
+#   sim-slot xcodebuild test -scheme App -destination id={udid} ...
+#   sim-slot xcrun simctl spawn {udid} ...
+#   sim-slot --reset-app com.example.app xcodebuild test -scheme App -destination id={udid} ...
+#   sim-slot --erase xcodebuild test -scheme App -destination id={udid} ...
+#   SIM_SLOTS=1 sim-slot --diagnostic sleep 40
+#   sim-slot --shutdown
+#
+# sim-slot leases a free pool simulator, boots it, and runs the command with {udid} in its arguments replaced by the
+# simulator's UDID (also in SIM_SLOT_UDID). The lease ends when the command ends. While every pool simulator is
+# leased, it waits. --shutdown shuts down the pool simulators that nobody has leased.
+#
+# The pool is sim-slot-1 to sim-slot-N, created on first use on the newest installed iOS runtime, as the newest
+# iPhone that runtime offers. After an Xcode or runtime update, each pool simulator is recreated once on the newer
+# runtime; one that has become unavailable is replaced too. A lease is a file lock held while
+# the command runs: the kernel frees it when the command ends or is killed, so a lease cannot leak. A session gets
+# the simulator it used last when that one is free. A different or unknown session means a full erase.
+# CLAUDE_CODE_SESSION_ID takes precedence over CODEX_THREAD_ID. Cold boots queue until the prior boot is ready.
+# Within a session, --reset-app resets permissions and uninstalls one app before the command reinstalls it.
+# Use --erase for a clean device, including Keychain and shared state.
+# --diagnostic borrows only registered slot 1 for observation across sessions, leaving its owner unchanged.
+# It may boot the device. Use only a trusted, non-mutating command, as the previous session's data is present.
+# The caller manages the observation deadline and shutdown. Never combine with --erase or --reset-app.
+#
+# SIM_SLOTS sets the pool size (default 4: one more than build-slot's 3, for a test run outside a build slot).
+# SIM_SLOT_DIR holds the locks and the UDIDs created by this pool. A device with a matching name alone is left alone.
+# SIM_SLOT_DEVICE pins the device type (a name such as "iPhone 17", or an identifier); pool simulators of another type
+# are recreated. Each lease is logged to $SIM_SLOT_DIR.log when it ends.
+# Checks: ~/.local/share/sim-slot/sim-slot-test.sh
+set -euo pipefail
+
+slots="${SIM_SLOTS:-4}"
+dir="${SIM_SLOT_DIR:-/tmp/sim-slots}"
+session="${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-}}"
+busy=75 # lockf's exit status when the lock is taken (EX_TEMPFAIL)
+
+publish_activity() {
+  local pending
+  pending="$(mktemp "$dir/.activity.XXXXXX")"
+  echo "$2" > "$pending"
+  mv -f "$pending" "$1"
+}
+
+valid_udid() {
+  [[ "$1" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]]
+}
+
+# Read only under the slot lock. The session owner marker controls reuse after a lease, never device ownership.
+registered_udid() {
+  local record="$dir/$1.udid" udid
+  [[ -e "$record" || -L "$record" ]] || return 0
+  if [[ ! -f "$record" || -L "$record" ]] || ! udid="$(cat "$record")" || ! valid_udid "$udid"; then
+    echo "sim-slot: invalid ownership record $record" >&2
+    return 1
+  fi
+  printf '%s\n' "$udid"
+}
+
+# Under the slot lock, journal create's stdout directly so a killed wrapper leaves the exact UDID.
+# With no type/runtime arguments, reconcile a prior attempt without launching another create.
+create_or_recover() {
+  python3 -I - "$dir/$i" "$name" "$owned" "$devices" "$@" <<'EOF'
+import json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+slot, name, owned, inventory = sys.argv[1:5]
+pending = Path(slot + ".pending")
+devices = json.loads(inventory)["devices"]
+def refuse():
+    sys.exit(f"sim-slot: cannot verify interrupted creation; inspect {pending} and simulator inventory before moving the file aside")
+
+if len(sys.argv) > 5:
+    device_type, runtime = sys.argv[5:]
+    before = [d["udid"] for ds in devices.values() for d in ds]
+    with pending.open("x") as journal:
+        print(json.dumps([name, owned, device_type, runtime, before]), file=journal, flush=True)
+        if subprocess.call(["xcrun", "simctl", "create", name, device_type, runtime], stdout=journal):
+            refuse()
+    devices = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
+
+if pending.is_symlink() or not pending.is_file():
+    refuse()
+try:
+    header, udid = pending.read_text().splitlines()
+    attempted, prior, device_type, runtime, before = json.loads(header)
+except (ValueError, TypeError, OSError):
+    refuse()
+if (not re.fullmatch(r"[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", udid)
+        or attempted != name or owned not in (prior, udid) or not isinstance(before, list)
+        or udid in before or udid == prior):
+    refuse()
+matches = [(r, d) for r, ds in devices.items() for d in ds if d["udid"] == udid]
+if len(matches) != 1:
+    refuse()
+r, device = matches[0]
+if (r != runtime or device.get("deviceTypeIdentifier") != device_type or device.get("name") != name
+        or device.get("state", "Shutdown") != "Shutdown"):
+    refuse()
+with tempfile.NamedTemporaryFile(mode="w", dir=pending.parent, delete=False) as record:
+    print(udid, file=record)
+os.replace(record.name, slot + ".udid")
+pending.unlink()
+print(udid)
+EOF
+}
+
+# clear_file_provider_domains <udid> <name>: a File Provider domain keeps "dataless" folders in data/Library/CloudStorage,
+# and macOS refuses to move a folder two levels or more above one, so `simctl erase` fails (NSCocoaErrorDomain 513).
+# The domain's own folder can move, so each entry of CloudStorage moves to $dir/file-provider-orphans, out of the
+# simulator, and is deleted there without materializing anything. A dataless folder that still holds items can't be
+# deleted by anything but its File Provider, so what can't be deleted stays there; it is a few KB.
+clear_file_provider_domains() {
+  python3 -I - "$1" "$2" "$dir/file-provider-orphans" "$(xcrun simctl list devices -j)" <<'EOF'
+import ctypes, json, os, stat, sys, uuid
+udid, name, orphans, devices = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])["devices"]
+data = next(d["dataPath"] for ds in devices.values() for d in ds if d["udid"] == udid)
+cloud = os.path.join(data, "Library", "CloudStorage")
+entries = os.listdir(cloud) if os.path.isdir(cloud) else []
+if not entries:
+    sys.exit()
+print(f"sim-slot: moving {name}'s File Provider folders, which block erase, out of it", file=sys.stderr)
+libc = ctypes.CDLL(None, use_errno=True)
+# Reading a dataless folder fails at once, instead of waiting for a File Provider that isn't running.
+libc.setiopolicy_np(3, 0, 1)  # IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, _OFF
+AT_FDCWD, AT_REMOVEDIR_DATALESS = -2, 0x0100  # private xnu flag: remove a dataless folder without materializing it
+kept = []
+
+def remove(path):
+    try:
+        st = os.lstat(path)
+        if st.st_flags & (stat.UF_IMMUTABLE | stat.UF_APPEND):
+            os.lchflags(path, st.st_flags & ~(stat.UF_IMMUTABLE | stat.UF_APPEND))
+        if not stat.S_ISDIR(st.st_mode):
+            os.unlink(path)
+            return
+        if not st.st_flags & stat.SF_DATALESS:
+            for entry in os.scandir(path):
+                remove(entry.path)
+        if libc.unlinkat(AT_FDCWD, os.fsencode(path), AT_REMOVEDIR_DATALESS if st.st_flags & stat.SF_DATALESS else 0x80):
+            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    except OSError as error:
+        kept.append(f"{path}: {error.strerror}")
+
+os.makedirs(orphans, exist_ok=True)
+for entry in entries:
+    moved = os.path.join(orphans, f"{udid}-{entry}-{uuid.uuid4()}")
+    os.rename(os.path.join(cloud, entry), moved)
+    remove(moved)
+if kept:
+    print("sim-slot: left in " + orphans + ":", *kept, sep="\n  ", file=sys.stderr)
+EOF
+}
+
+usage() {
+  echo "usage: sim-slot [--diagnostic | --erase | --reset-app <bundle-id>] <command...>   ({udid} in the command becomes the simulator's UDID)" >&2
+  echo "       sim-slot --shutdown" >&2
+  exit 64
+}
+
+[[ $# -gt 0 ]] || usage
+mkdir -p "$dir"
+
+mode=normal
+app=""
+case "$1" in
+  --leased)
+    # Internal: runs under the worker that holds the lock of pool simulator $2.
+    i="$2"
+    stamps="$3"
+    read -r _ asked _ < "$stamps"
+    leased="$(date +%s)"
+    publish_activity "$stamps" "$i $asked $leased 0 $$"
+    mode="$4"
+    app="$5"
+    shift 5
+    name="sim-slot-$i"
+    owned="$(registered_udid "$i")"
+    devices="$(xcrun simctl list devices -j)"
+    if [[ "$mode" != diagnostic && ( -e "$dir/$i.pending" || -L "$dir/$i.pending" ) ]]; then
+      owned="$(create_or_recover)"
+    fi
+    # Lines: the newest iOS runtime, device type, usable UDID, state, and an owned UDID to replace if outdated.
+    plan="$(python3 - "$owned" "${SIM_SLOT_DEVICE:-}" "$(xcrun simctl list runtimes -j)" "$devices" <<'EOF'
+import json, sys
+owned, pinned = sys.argv[1], sys.argv[2]
+runtimes, devices = json.loads(sys.argv[3])["runtimes"], json.loads(sys.argv[4])["devices"]
+ios = [r for r in runtimes if r.get("platform") == "iOS" and r.get("isAvailable")]
+if not ios:
+    sys.exit("sim-slot: no iOS simulator runtime is installed")
+runtime = max(ios, key=lambda r: [int(p) for p in r["version"].split(".")])
+# Simulator runtimes list device types newest first; without a pin, take the first iPhone.
+types = [t for t in runtime["supportedDeviceTypes"] if (pinned in (t["name"], t["identifier"]) if pinned else t.get("productFamily") == "iPhone")]
+if not types:
+    sys.exit(f"sim-slot: iOS {runtime['version']} has no device type " + (f"named {pinned}" if pinned else "for an iPhone"))
+device_type = types[0]["identifier"]
+keep, state, stale = "-", "Shutdown", ""
+for runtime_id, ds in devices.items():
+    for d in ds:
+        if d["udid"] != owned:
+            continue
+        usable = runtime_id == runtime["identifier"] and d.get("isAvailable") and (not pinned or d.get("deviceTypeIdentifier") == device_type)
+        if usable:
+            keep = owned
+            state = d.get("state", "Shutdown")
+        else:
+            stale = owned
+print(runtime["identifier"], device_type, keep, state, stale, sep="\n")
+EOF
+)"
+    udid="$(sed -n 3p <<<"$plan")"
+    state="$(sed -n 4p <<<"$plan")"
+    old="$(sed -n 5p <<<"$plan")"
+    if [[ "$mode" == diagnostic ]]; then
+      if [[ "$udid" == - || -n "$old" ]]; then
+        echo "sim-slot: diagnostic requires a compatible registered $name" >&2
+        exit 1
+      fi
+    else
+      if [[ -n "$old" ]]; then
+        echo "sim-slot: replacing $old, an outdated $name" >&2
+        xcrun simctl shutdown "$old" 2>/dev/null || true
+        xcrun simctl delete "$old"
+      fi
+      if [[ "$udid" == - ]]; then
+        udid="$(create_or_recover "$(sed -n 2p <<<"$plan")" "$(sed -n 1p <<<"$plan")")"
+      elif [[ "$mode" == erase || -z "$session" || "$(cat "$dir/$i.owner" 2>/dev/null)" != "$session" ]]; then
+        echo "sim-slot: erasing $name" >&2
+        xcrun simctl shutdown "$udid" 2>/dev/null || true
+        clear_file_provider_domains "$udid" "$name"
+        xcrun simctl erase "$udid"
+        state=Shutdown
+      fi
+      echo "$session" >"$dir/$i.owner"
+    fi
+    echo "sim-slot: using $name ($udid)" >&2
+    if [[ "$state" == Booted ]]; then
+      xcrun simctl bootstatus "$udid" >/dev/null
+    else
+      lockf -k "$dir/boot.lock" xcrun simctl bootstatus "$udid" -b >/dev/null
+    fi
+    if [[ -n "$app" ]]; then
+      installed="$(xcrun simctl listapps "$udid" | plutil -convert xml1 -o - - |
+        python3 -c 'import plistlib, sys; print(sys.argv[1] in plistlib.loads(sys.stdin.buffer.read()))' "$app")"
+      if [[ "$installed" == True ]]; then
+        xcrun simctl privacy "$udid" reset all "$app"
+        xcrun simctl uninstall "$udid" "$app"
+      fi
+    fi
+    export SIM_SLOT_UDID="$udid" BUILDMARSHAL_DEVICE=ios
+    publish_activity "$stamps" "$i $asked $leased $(date +%s) $$"
+    exec "${@//\{udid\}/$udid}"
+    ;;
+  --diagnostic)
+    slots=1
+    mode=diagnostic
+    shift
+    ;;
+  --erase)
+    [[ $# -ge 2 ]] || usage
+    mode=erase
+    shift
+    ;;
+  --reset-app)
+    [[ $# -ge 3 && -n "$2" && "$2" != -* ]] || usage
+    app="$2"
+    shift 2
+    ;;
+  --shutdown)
+    for i in $(seq 1 "$slots"); do
+      lockf -s -k -t 0 "$dir/$i.lock" "${BASH_SOURCE[0]}" --shutdown-idle "$i" || true
+    done
+    exit 0
+    ;;
+  --shutdown-idle)
+    # Internal: resolve the device while lockf holds the slot lock, also used to replace outdated devices.
+    udid="$(registered_udid "$2")"
+    if [[ -n "$udid" ]] && xcrun simctl list devices -j | python3 -c '
+import json, sys
+devices = json.load(sys.stdin)["devices"]
+sys.exit(not any(d["udid"] == sys.argv[1] for ds in devices.values() for d in ds))
+' "$udid"; then
+      xcrun simctl shutdown "$udid" 2>/dev/null || true
+    fi
+    exit 0
+    ;;
+  -*) usage ;;
+esac
+[[ $# -gt 0 && "$1" != -* ]] || usage
+
+if [[ -n "${BUILDMARSHAL_DEVICE:-}" ]]; then
+  echo 'sim-slot: cannot nest device leases' >&2
+  exit 64
+fi
+
+# The simulator this session used last comes first, so it is not erased.
+order=()
+for i in $(seq 1 "$slots"); do
+  if [[ -n "$session" && "$(cat "$dir/$i.owner" 2>/dev/null)" == "$session" ]]; then
+    order=("$i" ${order[@]+"${order[@]}"})
+  else
+    order+=("$i")
+  fi
+done
+
+# log_lease <simulator number> <exit status> <command...>: log when the lease was asked for, how long it waited for a
+# simulator, how long the simulator took to get ready, and how long the command ran. A killed sim-slot logs nothing.
+asked="$(date +%s)"
+log_lease() {
+  local i="$1" status="$2" now cmdline
+  shift 2
+  cmdline="$*"
+  now="$(date +%s)"
+  if [[ "$ready" == 0 ]]; then ready="$now"; fi
+  echo "$(date -r "$now" '+%F %T') asked $(date -r "$asked" '+%F %T') waited $((leased - asked))s ready $((ready - leased))s" \
+    "ran $((now - ready))s status $status sim-slot-$i: ${cmdline//$'\n'/ }" >>"$dir.log"
+}
+
+# A nonzero slot distinguishes a leased command exiting 75 from a busy lock.
+started="$dir/activity.$$"
+publish_activity "$started" "0 $asked 0 0"
+cleanup_activity() {
+  local worker
+  read -r _ _ _ _ worker < "$started" || return
+  [[ -n "$worker" ]] && kill -0 "$worker" 2>/dev/null || rm -f "$started"
+}
+trap cleanup_activity EXIT
+waited=false
+while :; do
+  for i in "${order[@]}"; do
+    status=0
+    # Use the same flock as lockf, but keep it through group cancellation until the payload exits.
+    python3 -c '
+import fcntl, os, signal, subprocess, sys
+from pathlib import Path
+lock, stamps, script, slot = sys.argv[1:5]
+with open(lock, "a") as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(75)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: None)
+    code = subprocess.call([script, "--leased", slot, stamps, *sys.argv[5:]])
+    if os.getppid() != int(stamps.rsplit(".", 1)[1]):
+        Path(stamps).unlink(missing_ok=True)
+    sys.exit(code if code >= 0 else 128 - code)
+' "$dir/$i.lock" "$started" "${BASH_SOURCE[0]}" "$i" "$mode" "$app" "$@" || status=$?
+    read -r acquired asked leased ready _ < "$started"
+    if [[ "$acquired" != 0 ]]; then
+      (log_lease "$i" "$status" "$@") 2>/dev/null || true
+      exit "$status"
+    fi
+    [[ "$status" == "$busy" ]] || { echo "sim-slot: python3 lease helper failed on $dir/$i.lock ($status)" >&2; exit "$status"; }
+  done
+  $waited || echo "sim-slot: all $slots simulators busy, waiting..." >&2
+  waited=true
+  sleep 1
+done

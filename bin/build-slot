@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+# Run a command while holding one of a few machine-wide build slots, so parallel Claude Code sessions (in any
+# project) take turns with heavy builds instead of starving each other of CPU and memory.
+#
+#   build-slot xcodebuild test -workspace App.xcworkspace ...
+#
+# The runner sets the shared limit in $BUILD_SLOT_DIR.limit (default 3). BUILD_SLOTS and the nearest
+# .buildmarshal/slots file can lower the number of slots an invocation can use.
+# A slot is reclaimed once neither its
+# wrapper nor its command is running. BUILD_SLOT_TIMEOUT (seconds, default 3600) stops a command that runs
+# longer, so a hung build cannot hold a slot for hours; it is sent TERM, then KILL BUILD_SLOT_GRACE seconds
+# later (default 30). Waiters list each holder, and each finished command is logged to $BUILD_SLOT_DIR.log.
+set -euo pipefail
+
+dir="${BUILD_SLOT_DIR:-/tmp/build-slots}"
+poll="${BUILD_SLOT_POLL:-5}"
+timeout="${BUILD_SLOT_TIMEOUT:-3600}"
+grace="${BUILD_SLOT_GRACE:-30}"
+mutex="$dir/mutex"
+
+valid_limit() {
+  if [[ ! "$2" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "build-slot: $1 must contain a positive integer (up to 9 digits)" >&2
+    exit 64
+  fi
+}
+
+load_limits() {
+  local host=3 project="$PWD" requested
+  if [[ -e "$dir.limit" ]]; then
+    host="$(cat "$dir.limit" 2>/dev/null || true)"
+    valid_limit "${host_limit_label:-$dir.limit}" "$host"
+  fi
+  host_slots="$host"
+  slots="$host"
+  while :; do
+    if [[ -e "${project%/}/.buildmarshal/slots" ]]; then
+      requested="$(cat "${project%/}/.buildmarshal/slots" 2>/dev/null || true)"
+      valid_limit "${project_limit_label:-$project/.buildmarshal/slots}" "$requested"
+      if (( requested < slots )); then slots="$requested"; fi
+      break
+    fi
+    [[ "$project" != / ]] || break
+    project="${project%/*}"
+    project="${project:-/}"
+  done
+  if [[ -n "${BUILD_SLOTS+x}" ]]; then
+    valid_limit BUILD_SLOTS "$BUILD_SLOTS"
+    if (( BUILD_SLOTS < slots )); then slots="$BUILD_SLOTS"; fi
+  fi
+}
+
+# Every acquisition and reclamation happens under one mutex, so a slot judged stale cannot be taken by
+# someone else before it is deleted. Holders free their own slot without it.
+take_mutex() {
+  until mkdir "$mutex" 2>/dev/null; do
+    [[ -z "${interrupted:-}" ]] || return 1
+    # ponytail: a process killed inside this short section stalls the others for a minute, and clearing it
+    # then can race with a new holder. Use a real lock (flock) if that ever matters.
+    [[ -n "$(find "$mutex" -maxdepth 0 -mmin +1 2>/dev/null)" ]] && rmdir "$mutex" 2>/dev/null
+    sleep 0.1
+  done
+}
+
+# Only "No such process" counts as dead. Any other failure, such as a sandbox that forbids inspecting the
+# process, counts as running, so a live holder never loses its slot.
+alive() {
+  local err
+  # Bash can lose SIGINT while waiting for a command substitution to finish.
+  # Keep the common live-holder check in the waiting shell.
+  kill -0 -- "$1" 2>/dev/null && return 0
+  err="$(LC_ALL=C kill -0 -- "$1" 2>&1)" && return 0
+  [[ "$err" != *"No such process"* ]]
+}
+
+group_running() {
+  local members
+  alive "-$1" || return 1
+  # A zombie cannot do any work. If process listings are restricted, keep the lease.
+  members="$(ps -ax -o pgid= -o stat= 2>/dev/null)" || return 0
+  awk -v group="$1" '$1 == group && $2 !~ /^Z/ { live = 1 } END { exit !live }' <<<"$members"
+}
+
+wrapper_running() {
+  local pid=""
+  IFS= read -r pid 2>/dev/null < "$1/pid" || true
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && alive "$pid"
+}
+
+running() {
+  local pid
+  wrapper_running "$1" && return 0
+  pid="$(cat "$1/child" 2>/dev/null || true)"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && group_running "$pid"
+}
+
+# A full pool can only defer this waiter for one poll. Always lock and
+# recheck before taking capacity or reclaiming a possibly stale slot.
+pool_full() {
+  local existing active=0
+  for existing in "$dir"/[0-9]*; do
+    [[ -d "$existing" && "${existing##*/}" =~ ^[1-9][0-9]*$ ]] || continue
+    wrapper_running "$existing" || return 1
+    active=$((active + 1))
+  done
+  (( active >= slots ))
+}
+
+try_acquire() {
+  local existing active=0 i=1
+  for existing in "$dir"/[0-9]*; do
+    [[ -d "$existing" && "${existing##*/}" =~ ^[1-9][0-9]*$ ]] || continue
+    if running "$existing"; then
+      active=$((active + 1))
+    else
+      # An interrupted PID read is not proof that the holder has exited.
+      [[ -z "$interrupted" ]] || return 1
+      rm -rf "$existing"
+    fi
+  done
+  (( active < slots )) || return 1
+  while [[ -e "$dir/$i" ]]; do i=$((i + 1)); done
+  lock="$dir/$i"
+  mkdir "$lock" || return 1
+  echo $$ > "$lock/pid"
+  echo "$token" > "$lock/token"
+  printf '%s\n' "$(date +%s)" > "$lock/started"
+  printf '%s\n' "$timeout" > "$lock/timeout"
+}
+
+# Only numeric lease metadata is read here. Legacy locks fall back to their directory timestamp.
+holder_rows() {
+  local now="$1" lock pid started age limit lease_token stopping
+  for lock in "$dir"/[0-9]*; do
+    [[ -d "$lock" && "${lock##*/}" =~ ^[1-9][0-9]*$ ]] && running "$lock" || continue
+    pid="$(cat "$lock/pid" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+    started="$(cat "$lock/started" 2>/dev/null || true)"
+    if ! [[ "$started" =~ ^[1-9][0-9]{0,9}$ ]]; then
+      if ! started="$(stat -c %Y "$lock" 2>/dev/null)"; then
+        started="$(stat -f %m "$lock" 2>/dev/null)" || continue
+      fi
+      [[ "$started" =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    fi
+    age=$((now > started ? now - started : 0))
+    limit="$(cat "$lock/timeout" 2>/dev/null || true)"
+    [[ "$limit" =~ ^(0|[1-9][0-9]{0,8})$ ]] || limit=null
+    lease_token="$(cat "$lock/token" 2>/dev/null || true)"
+    stopping=false
+    if [[ "$lease_token" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -e "$lock/stop.$lease_token" ]]; then
+      stopping=true
+    fi
+    printf '%s %s %s %s %s\n' "${lock##*/}" "$pid" "$age" "$limit" "$stopping"
+  done
+}
+
+waiter_rows() {
+  local now="$1" record pid started
+  for record in "$dir"/waiter.*; do
+    pid="${record##*.}"
+    [[ -f "$record" && "$pid" =~ ^[1-9][0-9]*$ ]] && alive "$pid" || continue
+    started="$(cat "$record" 2>/dev/null || true)"
+    [[ "$started" =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    printf '%s %s\n' "$pid" "$((now > started ? now - started : 0))"
+  done
+}
+
+# Device adapters publish slot (0 while waiting), request, lease and ready times, then an optional worker PID.
+# Ignore incomplete, stale and malformed snapshots. Never consult a platform tool here.
+device_rows() {
+  local now="$1" platform="$2" path="$3" record pid slot asked leased ready worker phase
+  for record in "$path"/activity.*; do
+    pid="${record##*.}"
+    [[ -f "$record" && ! -L "$record" && "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+    read -r slot asked leased ready worker 2>/dev/null < "$record" || continue
+    [[ -z "$worker" || "$worker" =~ ^[1-9][0-9]*$ ]] || continue
+    if ! alive "$pid"; then
+      [[ -n "$worker" && "$slot" != 0 ]] && alive "$worker" || continue
+      pid="$worker"
+    fi
+    [[ "$slot" =~ ^(0|[1-9][0-9]*)$ && "$asked" =~ ^[1-9][0-9]{0,9}$ &&
+       "$leased" =~ ^(0|[1-9][0-9]{0,9})$ && "$ready" =~ ^(0|[1-9][0-9]{0,9})$ ]] || continue
+    if [[ "$slot" == 0 ]]; then
+      slot=null phase=queue leased="$now" ready="$now"
+    elif [[ "$ready" == 0 ]]; then
+      phase=boot ready="$now"
+    else
+      phase=test
+    fi
+    printf '%s %s %s %s %s %s %s\n' "$platform" "$pid" "$slot" "$phase" \
+      "$((leased > asked ? leased - asked : 0))" "$((ready > leased ? ready - leased : 0))" \
+      "$((now > ready ? now - ready : 0))"
+  done
+}
+
+print_holders() {
+  local slot pid age limit stopping note
+  while read -r slot pid age limit stopping; do
+    [[ -n "$pid" ]] || continue
+    note=""
+    if [[ "$stopping" == true ]]; then
+      note=" (stopping)"
+    elif [[ "$limit" != null ]] && (( age > limit )); then
+      note=" (past the ${limit}s time limit)"
+    fi
+    printf 'build-slot:   slot %s, pid %s, running %ss%s\n' "$slot" "$pid" "$age" "$note"
+  done <<< "$1"
+}
+
+report_status() {
+  local format="$1" now holders waiters slot pid age limit stopping separator
+  local devices platform phase queued boot test
+  now="$(date +%s)"
+  devices="$(device_rows "$now" ios "${SIM_SLOT_DIR:-/tmp/sim-slots}"
+    device_rows "$now" android "${EMULATOR_SLOT_DIR:-${HOME:-}/.cache/buildmarshal/emulator-slots}")"
+  holders="$(holder_rows "$now")"
+  waiters="$(waiter_rows "$now")"
+  if [[ "$format" != --json ]]; then
+    printf 'build-slot: %s/%s slots active (effective limit %s), %s waiting\n' \
+      "$(awk 'NF { n++ } END { print n+0 }' <<< "$holders")" "$host_slots" "$slots" \
+      "$(awk 'NF { n++ } END { print n+0 }' <<< "$waiters")"
+    print_holders "$holders"
+    while read -r pid age; do
+      [[ -n "$pid" ]] || continue
+      printf 'build-slot:   waiter pid %s, waiting %ss\n' "$pid" "$age"
+    done <<< "$waiters"
+    while read -r platform pid slot phase queued boot test; do
+      [[ -n "$pid" ]] || continue
+      printf '%s: pid %s, slot %s, %s (queue %ss, boot %ss, test %ss)\n' \
+        "$platform" "$pid" "${slot/null/-}" "$phase" "$queued" "$boot" "$test"
+    done <<< "$devices"
+    return 0
+  fi
+  printf '{"capacity":%s,"effective_limit":%s,"holders":[' "$host_slots" "$slots"
+  separator=""
+  while read -r slot pid age limit stopping; do
+    [[ -n "$pid" ]] || continue
+    printf '%s{"slot":%s,"pid":%s,"elapsed_seconds":%s,"timeout_seconds":%s,"stopping":%s}' \
+      "$separator" "$slot" "$pid" "$age" "$limit" "$stopping"
+    separator=,
+  done <<< "$holders"
+  printf '],"waiters":['
+  separator=""
+  while read -r pid age; do
+    [[ -n "$pid" ]] || continue
+    printf '%s{"pid":%s,"elapsed_seconds":%s}' "$separator" "$pid" "$age"
+    separator=,
+  done <<< "$waiters"
+  if [[ -n "$devices" ]]; then
+    printf '],"devices":['
+    separator=""
+    while read -r platform pid slot phase queued boot test; do
+      printf '%s{"platform":"%s","pid":%s,"slot":%s,"phase":"%s","queue_seconds":%s,"boot_seconds":%s,"test_seconds":%s}' \
+        "$separator" "$platform" "$pid" "$slot" "$phase" "$queued" "$boot" "$test"
+      separator=,
+    done <<< "$devices"
+  fi
+  printf ']}\n'
+}
+
+# Internal: the command's own process registers itself in the slot under the mutex, and only if the slot
+# still belongs to the wrapper that started it. A slot reclaimed and retaken meanwhile has a new token.
+if [[ "${1:-}" == "--register" ]]; then
+  lock="$2" token="$3"
+  shift 3
+  take_mutex
+  if [[ "$(cat "$lock/token" 2>/dev/null || true)" != "$token" ]]; then
+    rmdir "$mutex"
+    exit 75
+  fi
+  echo $$ > "$lock/child"
+  rmdir "$mutex"
+  export BUILD_SLOT_ACTIVE_DIR="$(cd -- "$dir" && pwd -P)"
+  export BUILD_SLOT_ACTIVE_LOCK="${lock##*/}" BUILD_SLOT_ACTIVE_TOKEN="$token"
+  exec -- "$@"
+fi
+
+if [[ "${1:-}" == "--version" && $# == 1 ]]; then
+  entry="${BASH_SOURCE[0]}"
+  if [[ "$entry" != */* ]]; then entry="./$entry"; fi
+  version="$("${entry%/*}/buildmarshal" --version)"
+  printf 'build-slot %s\n' "${version#buildmarshal }"
+  exit
+fi
+
+if [[ "${1:-}" == "--status" && ( $# == 1 || ( $# == 2 && "${2:-}" == --json ) ) ]]; then
+  host_limit_label="runner limit file"
+  project_limit_label=".buildmarshal/slots"
+  load_limits
+  report_status "${2:-}"
+  exit
+fi
+if [[ -n "${BUILDMARSHAL_DEVICE:-}" ]]; then
+  echo 'build-slot: acquire build capacity before a device lease' >&2
+  exit 64
+fi
+load_limits
+if [[ "${1:-}" == "--" ]]; then shift; fi
+mkdir -p "$dir"
+pool="$(cd -- "$dir" && pwd -P)"
+if [[ "${BUILD_SLOT_ACTIVE_DIR:-}" == "$pool" &&
+      "${BUILD_SLOT_ACTIVE_LOCK:-}" =~ ^[1-9][0-9]*$ &&
+      -n "${BUILD_SLOT_ACTIVE_TOKEN:-}" &&
+      "$(cat "$pool/$BUILD_SLOT_ACTIVE_LOCK/token" 2>/dev/null || true)" == "$BUILD_SLOT_ACTIVE_TOKEN" ]]; then
+  exec -- "$@"
+fi
+
+interrupted=""
+signal_status=0
+signals=0
+child=""
+held=""
+mark_stopping() {
+  # The numbered slot may have been reused after a killed wrapper's payload exited.
+  # A delayed watchdog can only leave a marker for its own token.
+  { : > "$held/stop.$token"; } 2>/dev/null || true
+}
+interrupt() {
+  interrupted="$1"
+  signal_status="$2"
+  signals=$((signals + 1))
+  if [[ -n "${child:-}" ]]; then
+    kill -s "$1" -- "-$child" 2>/dev/null || true
+    mark_stopping
+  fi
+}
+trap 'interrupt INT 130' INT
+trap 'interrupt TERM 143' TERM
+trap 'interrupt HUP 129' HUP
+
+# Split the duration once per waiter, keeping the native numeric forms that
+# printf and sleep both accept (including leading + and hexadecimal seconds).
+split_poll() {
+  local amount scale=1
+  # printf treats a leading quote as a request for a character code.
+  [[ "$poll" != \'* && "$poll" != \"* ]] || return 1
+  # Try the complete number first since d is also a hexadecimal digit.
+  if ! LC_ALL=C printf -v amount '%.17g' "$poll" 2>/dev/null; then
+    case "$poll" in
+      ?*s) ;;
+      ?*m) scale=60 ;;
+      ?*h) scale=3600 ;;
+      ?*d) scale=86400 ;;
+      *) return 1 ;;
+    esac
+    LC_ALL=C printf -v amount '%.17g' "${poll%?}" 2>/dev/null || return 1
+  fi
+  if [[ "$amount" == inf && "$OSTYPE" == linux* ]]; then
+    ticks=-1 remainder=0
+    return
+  fi
+  [[ "$amount" == [0-9]* ]] || return 1
+  read -r ticks remainder < <(LC_ALL=C awk -v p="$amount" -v scale="$scale" 'BEGIN {
+    p *= scale
+    printf "%.0f %.9g\n", int(p), p % 1
+  }')
+}
+
+# SIGINT can land just before wait. Use short sleeps and drain the only
+# background job even if wait is interrupted, without signalling a reused PID.
+poll_slice() {
+  sleep "$1" &
+  until wait; do :; done
+  [[ -z "$interrupted" ]] || exit "$signal_status"
+}
+
+token="$$.$RANDOM.$(date +%s)"
+cmdline="$*"
+next_report=0
+waiting=false
+waiter="$dir/waiter.$$"
+cleanup() {
+  if $waiting; then rm -f "$waiter"; fi
+  if [[ -n "${held:-}" ]]; then rm -rf "$held"; fi
+}
+trap cleanup EXIT
+while :; do
+  [[ -z "$interrupted" ]] || exit "$signal_status"
+  if ! $waiting || ! pool_full; then
+    [[ -z "$interrupted" ]] || exit "$signal_status"
+    take_mutex || exit "$signal_status"
+    if try_acquire; then
+      held="$lock"
+      if $waiting; then
+        rm -f "$waiter"
+        waiting=false
+      fi
+    elif ! $waiting; then
+      for record in "$dir"/waiter.*; do
+        pid="${record##*.}"
+        [[ -f "$record" && "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+        if ! alive "$pid"; then rm -f "$record"; fi
+      done
+    fi
+    # Drain a pending release even if Ctrl-C interrupts wait.
+    rmdir "$mutex" &
+    release=$!
+    while :; do
+      before=$signals
+      wait "$release" && break
+      status=$?
+      # Bash can return -1 on retry if SIGINT coincides with rmdir finishing.
+      if (( status == -1 && signal_status != 0 )); then exit "$signal_status"; fi
+      (( status > 128 && signals != before )) || exit "$status"
+    done
+    if [[ -n "$held" ]]; then break; fi
+  fi
+  [[ -z "$interrupted" ]] || exit "$signal_status"
+  if ! $waiting; then
+    printf '%s\n' "$(date +%s)" > "$waiter"
+    waiting=true
+    if ! split_poll; then
+      [[ -z "$interrupted" ]] || exit "$signal_status"
+      echo 'build-slot: invalid BUILD_SLOT_POLL duration' >&2
+      exit 64
+    fi
+  fi
+  [[ -z "$interrupted" ]] || exit "$signal_status"
+  if (( SECONDS >= next_report )); then
+    echo "build-slot: all $slots slots busy, waiting. Holders:" >&2
+    print_holders "$(holder_rows "$(date +%s)")" >&2
+    next_report=$((SECONDS + 300))
+  fi
+  [[ -z "$interrupted" ]] || exit "$signal_status"
+  for ((i=0; ticks<0 || i<ticks; i++)); do poll_slice 1; done
+  if [[ "$remainder" != 0 ]]; then poll_slice "$remainder"; fi
+done
+waited_s=$SECONDS
+[[ -z "$interrupted" ]] || exit "$signal_status"
+
+# Keep the slot until the command has stopped, even when this wrapper is told to stop. The command registers
+# its own pid before it starts, so the slot stays held if this wrapper is killed outright. It runs in its own
+# process group, so stopping it also stops the processes it started.
+set -m
+"${BASH_SOURCE[0]}" --register "$held" "$token" "$@" <&0 &
+child=$!
+if [[ -n "$interrupted" ]]; then interrupt "$interrupted" "$signal_status"; fi
+# The watchdog has its own process group and survives the wrapper. Track the whole
+# payload group, since the command leader can exit before its children.
+(
+  # SECONDS can tick immediately after launch. Keep a relative timer in the
+  # watchdog's process group so stopping the watchdog also stops the timer.
+  set +m
+  sleep "$timeout" &
+  timer=$!
+  while group_running "$child"; do
+    if [[ -e "$held/stop.$token" ]]; then break; fi
+    if ! alive "$timer"; then
+      kill -TERM -- "-$child" 2>/dev/null || true
+      mark_stopping
+      echo "build-slot: stopping the command at its ${timeout}s time limit (BUILD_SLOT_TIMEOUT)" >&2
+      break
+    fi
+    sleep "$poll"
+  done
+  if group_running "$child"; then
+    sleep "$grace"
+    if group_running "$child"; then kill -KILL -- "-$child" 2>/dev/null || true; fi
+  fi
+  # Cancel last, since this also stops the watchdog. Its own PID pins the
+  # group even if the timer exits. Bash 3.2 lacks BASHPID and $$ is the wrapper.
+  if [[ "$(jobs -pr)" == "$timer" ]]; then
+    watchdog_pid="$(exec /bin/sh -c 'echo "$PPID"')"
+    kill -TERM -- "-$watchdog_pid" 2>/dev/null || true
+  fi
+) &
+watchdog=$!
+set +m
+set +e
+while :; do
+  before=$signals
+  wait "$child"; status=$?
+  (( signals == before )) && break
+done
+while group_running "$child"; do sleep "$poll"; done
+kill -- "-$watchdog" 2>/dev/null
+wait "$watchdog" 2>/dev/null
+echo "$(date '+%F %T') waited ${waited_s}s ran $((SECONDS - waited_s))s status $status: $cmdline" >> "$dir.log"
+exit "$status"

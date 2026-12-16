@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Route exact Swift test methods from .buildmarshal/swift.json."""
+import argparse
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+
+REASONS = {
+    "native": "configured for host SwiftPM",
+    "standalone": "requires a standalone iOS runtime",
+    "hosted": "requires a host app and --hosted",
+    "device": "requires a device lease and --device",
+}
+
+
+def run(route, names, config):
+    with tempfile.TemporaryDirectory() as work:
+        report = Path(work) / "results.xml"
+        command = [Path(__file__).resolve().with_name("build-slot")]
+        if route == "native":
+            # Swift Testing appends source locations to identifiers.
+            pattern = "^(" + "|".join(map(re.escape, names)) + ")(/|$)"
+            command += ["swift", "test", "--package-path", config.get("package", "."),
+                        "--filter", pattern, "--xunit-output", report]
+        else:
+            command += [config["runners"][route], route, ",".join(names), report]
+        passed = set()
+        process = None
+        cancelled = None
+
+        def forward(number, frame):
+            nonlocal cancelled
+            cancelled = number
+            if process is not None:
+                process.send_signal(number)
+
+        with ExitStack() as stack:
+            for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                previous = signal.signal(sig, forward)
+                stack.callback(signal.signal, sig, previous)
+            process = stack.enter_context(subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace"))
+            if cancelled is not None:  # Signal arrived during startup.
+                process.send_signal(cancelled)
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                # Apple XCTest does not always emit XML alongside Swift Testing.
+                match = re.match(r"Test Case '-\[(\S+) (\w+)\]' passed ", line)
+                if route == "native" and match:
+                    passed.add("/".join(match.groups()))
+        if cancelled is not None:
+            return 128 + cancelled
+        if process.returncode:
+            return process.returncode if process.returncode > 0 else 128 - process.returncode
+        for path in Path(work).glob("*.xml"):
+            for case in ET.parse(path).iter("testcase"):
+                name = f"{case.get('classname')}/{case.get('name')}"
+                if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+                    raise ValueError(f"did not pass: {name}")
+                passed.add(name)
+        if passed != set(names):
+            raise ValueError(f"expected {names}, passed {sorted(passed)}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--device", action="store_true")
+    parser.add_argument("--hosted", action="store_true")
+    parser.add_argument("methods", nargs="+")
+    args = parser.parse_args()
+    config = json.loads(Path(".buildmarshal/swift.json").read_text())
+    groups = {}
+    for name in dict.fromkeys(args.methods):
+        route = config["routes"].get(name)
+        if not re.fullmatch(r"\w+(?:\.\w+)+/\w+(?:\([\w:]*\))?", name) or route not in REASONS:
+            raise ValueError(f"unsupported test or route: {name}")
+        print(f"{name} -> {route}: {REASONS[route]}", flush=True)
+        groups.setdefault(route, []).append(name)
+    for route in groups:
+        if args.native_only and route != "native":
+            raise ValueError(f"--native-only excludes {route}")
+        if args.preview:
+            continue
+        if route == "native":
+            if not shutil.which("swift") or not (Path(config.get("package", ".")) / "Package.swift").is_file():
+                raise ValueError("native requires swift and a package manifest")
+            continue
+        if route in ("device", "hosted") and not getattr(args, route):
+            raise ValueError(REASONS[route])
+        if not shutil.which(config.get("runners", {}).get(route, "")):
+            raise ValueError(f"missing runner for {route}")
+    if not args.preview:
+        for route, names in groups.items():
+            status = run(route, names, config)
+            if status:
+                return status
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyError, AttributeError, OSError, TypeError, ValueError, ET.ParseError) as error:
+        sys.exit(f"buildmarshal-swift: {error}")

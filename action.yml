@@ -1,0 +1,8 @@
+name: Set up BuildMarshal
+description: Install the build CLI from this action's revision for the current job
+runs:
+  using: composite
+  steps:
+    - name: Install and verify BuildMarshal
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/setup-ci.sh"

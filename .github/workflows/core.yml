@@ -1,0 +1,44 @@
+name: Core CLI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Core CLI on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./
+      - name: Check the job installation
+        shell: bash
+        run: |
+          for tool in buildmarshal build-slot buildmarshal-swift sim-slot emulator-slot buildmarshal-gradle; do
+            path=$(command -v "$tool")
+            [[ "$path" == "$RUNNER_TEMP"/buildmarshal.*/bin/"$tool" ]]
+            cmp "bin/$tool" "$path"
+          done
+          build-slot printf '%s\n' 'BuildMarshal ready'
+      - name: Record host and verify a clean install
+        shell: bash
+        run: |
+          uname -a
+          if [[ "$(uname -s)" == Darwin ]]; then sw_vers; else cat /etc/os-release; fi
+          bash --version | sed -n '1p'
+          python3 --version
+          python3 tests/buildmarshal-test.py -v
+      - name: Verify command handling and shared capacity
+        shell: bash
+        run: python3 tests/build-capacity-test.py -v

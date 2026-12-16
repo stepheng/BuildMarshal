@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Run one Android debug test class or method from the project wrapper directory."""
+import argparse
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+
+def reports(directory):
+    return {path: path.stat().st_mtime_ns for path in directory.rglob("TEST-*.xml")}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("route", choices=("unit", "instrumentation", "physical"))
+    parser.add_argument("module", help="absolute Gradle module path, e.g. :app")
+    parser.add_argument("selector", help="package.Class[.method] for unit, package.Class[#method] otherwise")
+    args = parser.parse_args()
+    if args.route == "physical":
+        parser.error("requires a physical device; run separately on hardware")
+    if not re.fullmatch(r"(?::[\w-]+)+", args.module):
+        parser.error("expected a module path like :app")
+    unit = args.route == "unit"
+    if not re.fullmatch(r"[\w$]+(?:\.[\w$]+)+" + ("" if unit else r"(?:#[\w$]+)?"), args.selector):
+        parser.error("expected one fully qualified class or method")
+    if not os.access("./gradlew", os.X_OK):
+        parser.error("run from a project with an executable ./gradlew")
+
+    tools = Path(__file__).resolve().parent
+    command = [tools / "build-slot"]
+    build = Path(*args.module[1:].split(":")) / "build"
+    os.environ.pop("ANDROID_SERIAL", None)
+    if unit:
+        directory = build / "test-results/testDebugUnitTest"
+        command += ["./gradlew", args.module + ":testDebugUnitTest", "--tests", args.selector]
+    else:
+        if not os.access(tools / "emulator-slot", os.X_OK):
+            parser.error("install emulator-slot alongside buildmarshal-gradle")
+        directory = build / "outputs/androidTest-results/connected/debug"
+        command += [tools / "emulator-slot", "./gradlew", args.module + ":connectedDebugAndroidTest",
+                    "-Pandroid.testInstrumentationRunnerArguments.class=" + args.selector]
+
+    before = reports(directory)
+    with subprocess.Popen(command + ["--rerun"]) as process:
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, lambda number, frame: process.send_signal(number))
+        status = process.wait()
+    if status:
+        return status if status > 0 else 128 - status
+
+    # A successful task can be NO-SOURCE or an empty instrumentation run.
+    executed = skipped = 0
+    for path, modified in reports(directory).items():
+        if before.get(path) == modified:
+            continue
+        for case in ET.parse(path).iter("testcase"):
+            name = case.get("classname", "")
+            method = name + ("." if unit else "#") + case.get("name", "")
+            if args.selector not in (name, method):
+                continue
+            if case.find("skipped") is not None:
+                skipped += 1
+                continue
+            if case.find("failure") is not None or case.find("error") is not None:
+                print(f"failed test: {method}", file=sys.stderr)
+                return 1
+            executed += 1
+    print(f"{args.selector}: executed={executed} skipped={skipped}", file=sys.stderr)
+    if executed:
+        return 0
+    print(f"no matching executed test for {args.selector} in fresh reports under {directory}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ET.ParseError) as error:
+        sys.exit(f"buildmarshal-gradle: {error}")

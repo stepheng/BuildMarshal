@@ -1,0 +1,33 @@
+name: Runner rehearsal
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/rehearsal.yml
+      - tests/bootstrap-test.sh
+      - docs/bootstrap.md
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/rehearsal.yml
+      - tests/bootstrap-test.sh
+      - docs/bootstrap.md
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify installation, rollback and offline routes
+        shell: bash
+        run: |
+          uname -m
+          sw_vers
+          git --version
+          /bin/bash tests/bootstrap-test.sh

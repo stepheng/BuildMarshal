@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+entry="${BASH_SOURCE[0]}"
+if [[ "$entry" != */* ]]; then entry="./$entry"; fi
+peer="${entry%/*}/build-slot"
+
+usage() {
+  printf '%s\n' 'usage: buildmarshal --version | doctor | xcode-cache-config | status [--json] | setup [--apply] [--slots N]'
+}
+
+release_version() {
+  local source="$entry" target parent version
+  while [[ -L "$source" ]]; do
+    target="$(readlink "$source")" || return 1
+    case "$target" in
+      /*) source="$target" ;;
+      *) source="${source%/*}/$target" ;;
+    esac
+  done
+  parent="$(cd -- "${source%/*}/.." && pwd -P)" || return 1
+  IFS= read -r version < "$parent/VERSION" || return 1
+  printf '%s\n' "$version"
+}
+
+detect_project() {
+  local candidate
+  project="$(pwd -P)"
+  candidate="$project"
+  while [[ "$candidate" != / ]]; do
+    if [[ -e "$candidate/.git" ]]; then
+      project="$candidate"
+      break
+    fi
+    candidate="${candidate%/*}"
+    candidate="${candidate:-/}"
+  done
+  types=()
+  if [[ -f "$project/package.json" ]]; then types+=(javascript); fi
+  if [[ -f "$project/Package.swift" ]]; then types+=(swift); fi
+  if [[ -f "$project/build.gradle" || -f "$project/build.gradle.kts" ||
+        -f "$project/settings.gradle" || -f "$project/settings.gradle.kts" ]]; then types+=(gradle); fi
+  if [[ "${#types[@]}" == 0 ]]; then types+=(generic); fi
+}
+
+safe_setting() {
+  if [[ -L "$1" || ( -e "$1" && ! -f "$1" ) ]]; then
+    echo "buildmarshal: expected a regular settings file at $1" >&2
+    return 1
+  fi
+}
+
+write_setting() {
+  local path="$1" value="$2" temp
+  if [[ -f "$path" && "$(cat "$path")" == "$value" ]]; then return 0; fi
+  temp="$(mktemp "$path.XXXXXX")"
+  if ! printf '%s\n' "$value" > "$temp" || ! mv -f "$temp" "$path"; then
+    rm -f "$temp"
+    return 1
+  fi
+}
+
+setup() {
+  local apply=false slots="" settings type_lines
+  while (( $# )); do
+    case "$1" in
+      --apply) apply=true; shift ;;
+      --slots)
+        if [[ ! "${2:-}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+          echo 'buildmarshal: --slots requires a positive integer (up to 9 digits)' >&2
+          return 64
+        fi
+        slots="$2"
+        shift 2
+        ;;
+      *) usage >&2; return 64 ;;
+    esac
+  done
+
+  detect_project
+  settings="$project/.buildmarshal"
+  type_lines="$(printf '%s\n' "${types[@]}")"
+  printf 'Project: %s (%s)\n' "$project" "${types[*]}"
+  printf '%s\n%s\n' "$settings/project-types" "$type_lines"
+  if [[ -n "$slots" ]]; then
+    printf '%s\n%s\n' "$settings/slots" "$slots"
+  else
+    printf 'Keep the existing slot preference or inherit the runner limit.\n'
+  fi
+  if ! $apply; then
+    printf 'Preview only. Run again with --apply to write these settings.\n'
+    return 0
+  fi
+
+  if [[ -L "$settings" ]]; then
+    echo "buildmarshal: settings directory is a symbolic link: $settings" >&2
+    return 1
+  fi
+  safe_setting "$settings/project-types"
+  if [[ -n "$slots" ]]; then safe_setting "$settings/slots"; fi
+  mkdir -p "$settings"
+  write_setting "$settings/project-types" "$type_lines"
+  if [[ -n "$slots" ]]; then write_setting "$settings/slots" "$slots"; fi
+}
+
+writable_directory() {
+  local parent="$1"
+  if [[ "$parent" != /* ]]; then parent="$PWD/$parent"; fi
+  while [[ ! -e "$parent" ]]; do parent="${parent%/*}"; parent="${parent:-/}"; done
+  [[ -d "$parent" && -w "$parent" && -x "$parent" ]]
+}
+
+doctor() {
+  local dependency healthy=true version slot_version pool log
+  detect_project
+  printf 'Project: %s (%s)\n' "$project" "${types[*]}"
+  for dependency in awk bash cat date find mkdir mktemp mv ps readlink rm rmdir sleep stat; do
+    if ! command -v "$dependency" > /dev/null; then
+      printf 'Missing: %s. Install the standard Unix tool and add it to PATH.\n' "$dependency" >&2
+      healthy=false
+    fi
+  done
+  if ! $healthy; then return 1; fi
+
+  if ! version="$(release_version)"; then
+    printf 'Cannot read the installed version. Reinstall BuildMarshal from a pinned checkout.\n' >&2
+    return 1
+  fi
+  printf 'buildmarshal %s (%s)\n' "$version" "$entry"
+  if [[ ! -x "$peer" ]] || ! slot_version="$("$peer" --version)" ||
+     [[ "$slot_version" != "build-slot $version" ]]; then
+    printf 'Missing or mismatched build-slot at %s. Reinstall the same BuildMarshal version.\n' "$peer" >&2
+    return 1
+  fi
+  printf '%s (%s)\n' "$slot_version" "$peer"
+
+  pool="${BUILD_SLOT_DIR:-/tmp/build-slots}"
+  log="$pool.log"
+  if [[ "$log" != /* ]]; then log="$PWD/$log"; fi
+  if ! writable_directory "$pool" ||
+     { [[ ! -e "$log" ]] && ! writable_directory "${log%/*}"; } ||
+     [[ -e "$log" && ( ! -f "$log" || ! -w "$log" ) ]]; then
+    printf 'Cannot write to the build pool at %s. Set BUILD_SLOT_DIR to a writable runner path.\n' "$pool" >&2
+    return 1
+  fi
+  if ! "$peer" --status; then
+    printf 'Correct the reported limit in BUILD_SLOTS, the project settings or the runner limit file.\n' >&2
+    return 1
+  fi
+}
+
+case "${1:-}" in
+  setup) shift; setup "$@" ;;
+  xcode-cache-config)
+    [[ $# == 1 ]] || { usage >&2; exit 64; }
+    cat <<'XCCONFIG'
+COMPILATION_CACHE_ENABLE_CACHING = YES
+SWIFT_ENABLE_PREFIX_MAPPING = YES
+CLANG_ENABLE_PREFIX_MAPPING = YES
+SWIFT_ENABLE_PROJECT_PREFIX_MAPPING = YES
+CLANG_ENABLE_PROJECT_PREFIX_MAPPING = YES
+SWIFT_OTHER_PREFIX_MAPPINGS = $(WORKSPACE_DIR)=/^ws
+CLANG_OTHER_PREFIX_MAPPINGS = $(WORKSPACE_DIR)=/^ws
+XCCONFIG
+    ;;
+  status)
+    shift
+    if (( $# == 0 )) || [[ $# == 1 && "$1" == --json ]]; then
+      exec "$peer" --status "$@"
+    fi
+    usage >&2
+    exit 64
+    ;;
+  doctor) [[ $# == 1 ]] || { usage >&2; exit 64; }; doctor ;;
+  --version)
+    [[ $# == 1 ]] || { usage >&2; exit 64; }
+    version="$(release_version)"
+    printf 'buildmarshal %s\n' "$version"
+    ;;
+  --help) usage ;;
+  *) usage >&2; exit 64 ;;
+esac
